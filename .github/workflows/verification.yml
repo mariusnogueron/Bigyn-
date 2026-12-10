@@ -1,0 +1,112 @@
+# Vérification d'une PR : la même dans tous mes repos, posée et tenue à jour par centre-ia (mac/git/equiper-repo.sh).
+# À modifier dans centre-ia/modeles/verification.yml, pas ici.
+#
+# Elle ne tourne pas sur un brouillon : la sauvegarde automatique pousse à chaque réponse de Claude, et seule une PR
+# passée en « prête » est vérifiée. Claude la fusionne ensuite en squash si tout est vert (centre-ia/mac/git/terminer.sh).
+#   1. Secrets : gitleaks sur les commits de la PR.
+#   2. Code : si aucun autre workflow du repo ne vérifie déjà les PR, installation puis, s'ils existent, les scripts
+#      lint, typecheck, test et build (Node : pnpm, bun, yarn ou npm selon le lockfile) ; pour Python, uv sync, puis
+#      ruff si le projet le configure et pytest s'il a des tests. Un repo sans code ne passe que l'étape 1.
+name: Vérification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: verification-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verification:
+    name: Vérification
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Secrets (gitleaks)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          VERSION: 8.30.1
+          EMPREINTE: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          archive="gitleaks_${VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/$archive"
+          echo "$EMPREINTE  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+          args=(git --no-banner --redact --exit-code 1)
+          [ -n "$BASE" ] && args+=("--log-opts=$BASE..HEAD")
+          "$RUNNER_TEMP/gitleaks" "${args[@]}" .
+
+      - name: Pile
+        id: pile
+        run: |
+          autre=$(grep -lE '^[[:space:]]*pull_request' .github/workflows/*.y*ml 2>/dev/null | grep -v '/verification\.yml$' | head -n 1 || true)
+          if [ -n "$autre" ]; then
+            echo "::notice title=Code vérifié ailleurs::$autre vérifie déjà les PR : ici, seulement les secrets."
+            exit 0
+          fi
+          if [ -f package.json ]; then
+            echo "node=true" >>"$GITHUB_OUTPUT"
+            if [ -f pnpm-lock.yaml ]; then pm=pnpm
+            elif [ -f bun.lock ] || [ -f bun.lockb ]; then pm=bun
+            elif [ -f yarn.lock ]; then pm=yarn
+            else pm=npm; fi
+            echo "pm=$pm" >>"$GITHUB_OUTPUT"
+            version=24
+            for f in .nvmrc .node-version; do [ -f "$f" ] && version=$(tr -d 'v \n' <"$f"); done
+            echo "version=$version" >>"$GITHUB_OUTPUT"
+          fi
+          [ -f pyproject.toml ] && echo "python=true" >>"$GITHUB_OUTPUT"
+          true
+
+      - if: steps.pile.outputs.node == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.pile.outputs.version }}
+
+      - if: steps.pile.outputs.pm == 'bun'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Node
+        if: steps.pile.outputs.node == 'true'
+        env:
+          PM: ${{ steps.pile.outputs.pm }}
+        run: |
+          case $PM in
+            pnpm | yarn) corepack enable ;;
+          esac
+          case $PM in
+            pnpm) pnpm install --frozen-lockfile ;;
+            bun) bun install --frozen-lockfile ;;
+            yarn) yarn install --immutable ;;
+            npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
+          esac
+          for s in lint typecheck test build; do
+            # Le script de test laissé par npm init (« no test specified ») ne compte pas.
+            if jq -e --arg s "$s" '(.scripts[$s] // "") as $c | $c != "" and ($c | test("no test specified") | not)' package.json >/dev/null; then
+              echo "::group::$PM run $s"
+              $PM run "$s"
+              echo "::endgroup::"
+            fi
+          done
+
+      - if: steps.pile.outputs.python == 'true'
+        uses: astral-sh/setup-uv@v6
+
+      - name: Python
+        if: steps.pile.outputs.python == 'true'
+        run: |
+          if [ -f uv.lock ]; then uv sync --locked --all-extras --dev; else uv sync --all-extras --dev; fi
+          if grep -q '^\[tool\.ruff' pyproject.toml; then uv run --with ruff ruff check .; fi
+          if find . -path ./.venv -prune -o \( -name 'test_*.py' -o -name '*_test.py' \) -print | grep -q .; then
+            uv run --with pytest pytest -q
+          fi
